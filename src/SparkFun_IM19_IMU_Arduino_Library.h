@@ -134,6 +134,26 @@ typedef struct
     //IM19_GNSS_data_t *callbackData;
 } IM19_GNSS_t;
 
+// Raw sensor readings from the MEMS message, output at 100Hz when enabled with AT+MEMS_OUTPUT
+typedef struct
+{
+    double timestamp = 0; // hhmmss.ss
+    float accelX = 0;     // g
+    float accelY = 0;
+    float accelZ = 0;
+    float gyroX = 0; // rad/s
+    float gyroY = 0;
+    float gyroZ = 0;
+    float magX = 0; // uT. Listed as reserved in the v1.4.1 integration guide, magnetometer in the v1.1 manual
+    float magY = 0;
+    float magZ = 0;
+} IM19_MEMS_data_t;
+
+typedef struct
+{
+    IM19_MEMS_data_t data;
+} IM19_MEMS_t;
+
 const uint8_t im19Sync1 = 'f';
 const uint8_t im19Sync2 = 'm';
 const uint8_t im19Sync3 = 'i';
@@ -159,7 +179,7 @@ const uint8_t offsetNaviDownwardSpeed = 44;
 const uint8_t offsetNaviRollAngle = 48;
 const uint8_t offsetNaviPitchAngle = 52;
 const uint8_t offsetNaviHeading = 56;
-const uint8_t offsetNaviPositionAccuracy = 56;
+const uint8_t offsetNaviPositionAccuracy = 60;
 const uint8_t offsetNaviAccelZeroBiasX = 64;
 const uint8_t offsetNaviAccelZeroBiasY = 68;
 const uint8_t offsetNaviAccelZeroBiasZ = 72;
@@ -191,6 +211,16 @@ const uint8_t offsetGnssDifferentialAge = 90;
 const uint8_t offsetGnssCheckSum = 91;
 const uint8_t im19GnssLength = 91;
 
+const uint8_t offsetMemsTimestamp = 4;
+const uint8_t offsetMemsAccelX = 12;
+const uint8_t offsetMemsAccelY = 16;
+const uint8_t offsetMemsAccelZ = 20;
+const uint8_t offsetMemsGyroX = 24;
+const uint8_t offsetMemsGyroY = 28;
+const uint8_t offsetMemsGyroZ = 32;
+const uint8_t offsetMemsMagX = 36;
+const uint8_t offsetMemsMagY = 40;
+const uint8_t offsetMemsMagZ = 44;
 const uint8_t offsetMemsCheckSum = 48;
 const uint8_t im19MemsLength = 48;
 
@@ -199,6 +229,7 @@ class IM19
   private:
     unsigned long lastUpdateNavi = 0;
     unsigned long lastUpdateGnss = 0;
+    unsigned long lastUpdateMems = 0;
 
     // void sendSerialHw(uint8_t commandLength);
     // void sendSerialSw(uint8_t commandLength);
@@ -211,6 +242,8 @@ class IM19
     HardwareSerial *_hwSerialPort = nullptr;
 
   public:
+    ~IM19();
+
     bool begin(HardwareSerial &serialPort);
     bool isConnected();
 
@@ -246,6 +279,10 @@ class IM19
     bool initGnss(uint8_t rate = 5);
     IM19_GNSS_t *packetGnss = nullptr;
 
+    // MEMS frames are stored as they arrive. Unlike NAVI and GNSS, reading them never sends a command:
+    // turn the output on with enableMemsUART1().
+    IM19_MEMS_t *packetMems = nullptr;
+
     static const size_t maxResponseLen = 128;
     char *gVersionResponse = nullptr;
     bool queryVersionResponse(char *printableResponse, size_t responseCapacity);
@@ -262,6 +299,7 @@ class IM19
     uint16_t getGnssFreshLimitMs();
     void setGnssFreshLimitMs(uint16_t staleAmountMs);
     uint32_t getGnssAge();
+    uint32_t getMemsAge(); // Milliseconds since the last MEMS frame, or since boot if none has arrived
 
     bool factoryReset();
     bool saveConfiguration();
@@ -316,10 +354,25 @@ class IM19
     uint8_t getGnssSolutionState();
     uint8_t getGnssDifferentialAge();
 
+    // Raw MEMS readings. Return 0 (or false) until the first MEMS frame arrives.
+    bool getMems(IM19_MEMS_data_t &memsData); // Copy of the most recent frame
+    double getMemsTimestamp();
+    float getMemsAccelX();
+    float getMemsAccelY();
+    float getMemsAccelZ();
+    float getMemsGyroX();
+    float getMemsGyroY();
+    float getMemsGyroZ();
+    float getMemsMagX();
+    float getMemsMagY();
+    float getMemsMagZ();
+
     bool isRtkFixed(); //Check is GNSS is reporting as fixed. Requires "GNSS_OUTPUT=UART1,ON" during config.
     bool isReady(); //IMU is online and ready for a shake
     bool isInitialized(); //IMU has been shaken, but is not yet outputting modified lat/lon/alt
     bool isCorrecting(); //IMU has been shaken and is outputting modified lat/lon/alt
+    bool isCorrectingAnyFix(); //As isCorrecting() but without requiring RTK Fix: the host decides which fix types to accept
+    bool isHeadingValid(); //Filter initialized: yaw is valid. Before that, roll and pitch only (yaw reads 10 rad)
     //bool isTiltError(); //Returns true when 
 };
 

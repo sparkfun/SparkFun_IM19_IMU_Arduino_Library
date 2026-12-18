@@ -18,6 +18,18 @@
 
 IM19_PARSE_STATE im19Parse = {IM19_PARSE_STATE_WAITING_FOR_SYNC1};
 
+// Free the packet containers
+IM19::~IM19()
+{
+    delete packetNavi;
+    packetNavi = nullptr;
+    delete packetGnss;
+    packetGnss = nullptr;
+    delete packetMems;
+    packetMems = nullptr;
+    releaseVersionResponse();
+}
+
 bool IM19::begin(HardwareSerial &serialPort)
 {
     _hwSerialPort = &serialPort;
@@ -166,76 +178,68 @@ uint32_t IM19::getGnssAge()
 {
     return (millis() - lastUpdateGnss);
 }
+uint32_t IM19::getMemsAge()
+{
+    return (millis() - lastUpdateMems);
+}
+
+// Return true if the most recent bytes received end with the given text
+static bool im19EndsWith(const uint8_t *recent, size_t recentLength, const char *text)
+{
+    size_t textLength = strlen(text);
+    if (textLength > recentLength)
+        return (false);
+    return (memcmp(&recent[recentLength - textLength], text, textLength) == 0);
+}
 
 // Send a command and verify OK response
 // Return IM19_RESULT_OK if OK is found
 // Return IM19_RESULT_SAVING if 'Saving...' is found
+// Responses look like \r\nOK\r\n\r\n, \r\n OK\r\n, Error\r\n or Saving...
+// Binary NAVI, GNSS or MEMS frames may arrive before and after the response, and can contain '\r' bytes, so look
+// for the response text itself rather than for the first '\r'.
 Im19Result IM19::sendString(const char *command, uint16_t maxWaitMs)
 {
     clearBuffer();
 
     serialPrintln(command); // Sends \r\n
 
-    uint8_t response[150];
-    uint8_t maxResponseLength = sizeof(response);
-    uint8_t responseLength = 0;
-    Im19Result result;
+    uint8_t recent[16]; // The most recent bytes received, oldest first
+    size_t recentLength = 0;
 
-    // Responses to commands: \r\nOK\r\n\r\n or ERROR
-    result = scanForStart(im19ResponseStart, maxWaitMs);
-    if (result != IM19_RESULT_OK)
-        return (result);
-
-    response[responseLength++] = im19ResponseStart;
-
-    // debugPrintf("sendString response: %c", im19ResponseStart);
-
-    unsigned long lastByteReceivedTime = millis();
-    while (1)
+    unsigned long startTime = millis();
+    while ((millis() - startTime) < maxWaitMs)
     {
-        if (millis() - lastByteReceivedTime > maxWaitMs)
+        if (serialAvailable() == 0)
         {
-            debugPrintf("Timeout end byte");
-            return (IM19_RESULT_TIMEOUT_END_BYTE);
+            delay(1);
+            continue;
         }
 
-        if (serialAvailable())
+        // Add the byte, dropping the oldest when full
+        if (recentLength == sizeof(recent))
         {
-            byte incoming = serialRead();
-            response[responseLength] = incoming;
-            if (incoming == '\r') // Stop when second \r is found
-                break;
-
-            // Serial.write(incoming);
-
-            responseLength++;
-            if (responseLength == maxResponseLength - 1) // Leave room for terminator
-            {
-                debugPrintf("Response overflow");
-                return (IM19_RESULT_RESPONSE_OVERFLOW);
-            }
+            memmove(recent, &recent[1], sizeof(recent) - 1);
+            recentLength--;
         }
+        recent[recentLength++] = serialRead();
 
-        delay(1);
-    }
+        // Require the line break or space before OK so binary data is unlikely to match
+        if (im19EndsWith(recent, recentLength, "\nOK\r") || im19EndsWith(recent, recentLength, " OK\r"))
+            return (IM19_RESULT_OK);
 
-    response[responseLength] = '\0'; // Terminate
-
-    char *okPointer = strstr((char *)response, "OK");
-    if (okPointer == nullptr)
-    {
-        // Look for special response for SAVE_ALL
-        char *savingPointer = strstr((char *)response, "Saving...");
-        if (savingPointer != nullptr)
-        {
+        if (im19EndsWith(recent, recentLength, "Saving..."))
             return (IM19_RESULT_SAVING);
-        }
 
-        debugPrintf("OK not found in response (%d bytes): %s", responseLength, response);
-        return (IM19_RESULT_COMMAND_ERROR); // Not found
+        if (im19EndsWith(recent, recentLength, "rror\r")) // Error or ERROR
+        {
+            debugPrintf("Error response to: %s", command);
+            return (IM19_RESULT_COMMAND_ERROR);
+        }
     }
 
-    return (IM19_RESULT_OK);
+    debugPrintf("Timeout waiting for response to: %s", command);
+    return (IM19_RESULT_TIMEOUT);
 }
 
 // Send a command and verify OK response
@@ -385,6 +389,26 @@ bool IM19::isCorrecting()
         (getNaviStatus() & (1 << 20)))
         return (true);
     return (false);
+}
+
+// isCorrectingAnyFix - Same status bits as isCorrecting() but without the RTK Fix check.
+// The IM19 keeps running its filter when the GNSS fix degrades (RTK Float, PPP, 3D). The host decides which fix
+// types it accepts tilt-compensated positions for.
+bool IM19::isCorrectingAnyFix()
+{
+    uint32_t status = getNaviStatus();
+    return ((status & (1 << 17)) && (status & (1 << 18)) && (status & (1 << 19)) && (status & (1 << 20)));
+}
+
+// isHeadingValid - Bit 17 (filter initialization complete)
+// Roll and pitch are output from power on. Yaw is only estimated once the filter is initialized, which needs RTK
+// Fix. Until then yaw reads exactly 10 radians.
+bool IM19::isHeadingValid()
+{
+    if ((getNaviStatus() & (1 << 17)) == 0)
+        return (false);
+    float yaw = getNaviHeading();
+    return ((yaw > -7.0) && (yaw < 7.0)); // Valid yaw is within +/- 2 PI
 }
 
 // Given the start character to look for
@@ -821,6 +845,29 @@ void IM19::eomHandler(IM19_PARSE_STATE *parse)
         memcpy(&packetGnss->data.satellitesInView, &parse->buffer[offsetGnssSatellitesInView], sizeof(uint8_t));
         memcpy(&packetGnss->data.solutionState, &parse->buffer[offsetGnssSolutionState], sizeof(uint8_t));
         memcpy(&packetGnss->data.differentialAge, &parse->buffer[offsetGnssDifferentialAge], sizeof(uint8_t));
+    }
+    else if (parse->messageType == im19MessageTypeMems)
+    {
+        // Allocate on the first frame. No command is sent: the output was enabled by the caller.
+        if (packetMems == nullptr)
+        {
+            packetMems = new IM19_MEMS_t;
+            if (packetMems == nullptr)
+                return;
+        }
+
+        lastUpdateMems = millis(); // Update stale marker
+
+        memcpy(&packetMems->data.timestamp, &parse->buffer[offsetMemsTimestamp], sizeof(double));
+        memcpy(&packetMems->data.accelX, &parse->buffer[offsetMemsAccelX], sizeof(float));
+        memcpy(&packetMems->data.accelY, &parse->buffer[offsetMemsAccelY], sizeof(float));
+        memcpy(&packetMems->data.accelZ, &parse->buffer[offsetMemsAccelZ], sizeof(float));
+        memcpy(&packetMems->data.gyroX, &parse->buffer[offsetMemsGyroX], sizeof(float));
+        memcpy(&packetMems->data.gyroY, &parse->buffer[offsetMemsGyroY], sizeof(float));
+        memcpy(&packetMems->data.gyroZ, &parse->buffer[offsetMemsGyroZ], sizeof(float));
+        memcpy(&packetMems->data.magX, &parse->buffer[offsetMemsMagX], sizeof(float));
+        memcpy(&packetMems->data.magY, &parse->buffer[offsetMemsMagY], sizeof(float));
+        memcpy(&packetMems->data.magZ, &parse->buffer[offsetMemsMagZ], sizeof(float));
     }
     else
     {
@@ -1443,4 +1490,52 @@ uint8_t IM19::getGnssDifferentialAge()
 {
     IM19_CHECK_POINTER_BOOL(packetGnss, initGnss); // Check that RAM has been allocated
     return (packetGnss->data.differentialAge);
+}
+
+bool IM19::getMems(IM19_MEMS_data_t &memsData)
+{
+    if (packetMems == nullptr)
+        return (false);
+    memsData = packetMems->data;
+    return (true);
+}
+double IM19::getMemsTimestamp()
+{
+    return (packetMems == nullptr ? 0 : packetMems->data.timestamp);
+}
+float IM19::getMemsAccelX()
+{
+    return (packetMems == nullptr ? 0 : packetMems->data.accelX);
+}
+float IM19::getMemsAccelY()
+{
+    return (packetMems == nullptr ? 0 : packetMems->data.accelY);
+}
+float IM19::getMemsAccelZ()
+{
+    return (packetMems == nullptr ? 0 : packetMems->data.accelZ);
+}
+float IM19::getMemsGyroX()
+{
+    return (packetMems == nullptr ? 0 : packetMems->data.gyroX);
+}
+float IM19::getMemsGyroY()
+{
+    return (packetMems == nullptr ? 0 : packetMems->data.gyroY);
+}
+float IM19::getMemsGyroZ()
+{
+    return (packetMems == nullptr ? 0 : packetMems->data.gyroZ);
+}
+float IM19::getMemsMagX()
+{
+    return (packetMems == nullptr ? 0 : packetMems->data.magX);
+}
+float IM19::getMemsMagY()
+{
+    return (packetMems == nullptr ? 0 : packetMems->data.magY);
+}
+float IM19::getMemsMagZ()
+{
+    return (packetMems == nullptr ? 0 : packetMems->data.magZ);
 }
